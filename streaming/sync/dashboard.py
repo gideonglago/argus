@@ -27,7 +27,15 @@ logger = logging.getLogger(__name__)
 
 
 class LiveDashboard(StateSink):
-    def __init__(self, host: str = "127.0.0.1", port: int = 8800, event_buffer: int = 500) -> None:
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8800,
+        event_buffer: int = 500,
+        *,
+        query_agent=None,
+        history=None,
+    ) -> None:
         self.host = host
         self.port = port
         self._lock = threading.Lock()
@@ -37,6 +45,15 @@ class LiveDashboard(StateSink):
         self._seq = 0
         self._server = None
         self._thread: Optional[threading.Thread] = None
+        # Optional Tier-6 chat: a QueryAgent + a HistoryStore to read from. When
+        # both are present the page shows a chat box and POST /ask answers
+        # questions grounded in the same live state the dashboard renders.
+        self._agent = query_agent
+        self._history = history
+
+    @property
+    def chat_enabled(self) -> bool:
+        return self._agent is not None and self._history is not None
 
     # -- StateSink (pipeline thread; cheap) --------------------------------
     def on_event(self, event: Event) -> None:
@@ -58,21 +75,51 @@ class LiveDashboard(StateSink):
         with self._lock:
             return [(s, e) for (s, e) in self._events if s > seq]
 
+    # -- chat (Tier 6) -----------------------------------------------------
+    def answer(self, question: str) -> dict:
+        """Answer a scene question via the query agent. Never raises.
+
+        Runs on the server's threadpool (a slow mlx/gemini call does not block the
+        SSE loop) and reads only the thread-safe HistoryStore, so it never races
+        the pipeline. Returns a small JSON-ready dict.
+        """
+        if not self.chat_enabled:
+            return {"ok": False, "text": "chat is not enabled", "source": "dashboard"}
+        q = (question or "").strip()
+        if not q:
+            return {"ok": False, "text": "empty question", "source": "dashboard"}
+        # Lazy import keeps dashboard.py free of the query package at import time.
+        from streaming.query.context import build_context
+
+        ctx = build_context(self._history, question=q)
+        ans = self._agent.ask(q, ctx)
+        return {
+            "ok": ans.ok,
+            "text": ans.text,
+            "source": ans.source,
+            "latency_ms": round(ans.latency_ms),
+        }
+
     # -- server lifecycle --------------------------------------------------
     def start(self) -> None:
         import uvicorn
-        from fastapi import FastAPI
+        from fastapi import Body, FastAPI
         from fastapi.responses import HTMLResponse, StreamingResponse
 
         app = FastAPI()
 
         @app.get("/")
         def index() -> "HTMLResponse":
-            return HTMLResponse(_HTML)
+            flag = "true" if self.chat_enabled else "false"
+            return HTMLResponse(_HTML.replace("__CHAT_ENABLED__", flag))
 
         @app.get("/stream")
         def stream() -> "StreamingResponse":
             return StreamingResponse(self._sse(), media_type="text/event-stream")
+
+        @app.post("/ask")
+        def ask(payload: dict = Body(...)) -> dict:
+            return self.answer(payload.get("q", ""))
 
         config = uvicorn.Config(app, host=self.host, port=self.port, log_level="warning")
         self._server = uvicorn.Server(config)
@@ -125,6 +172,13 @@ th{color:#6c7086;font-weight:500}tr+tr td{border-top:1px solid #151b27}
 .t-semantic_note{color:#cba6f7}.t-activity_change{color:#f9e2af}
 .dot{display:inline-block;width:7px;height:7px;border-radius:50%;background:#a6e3a1;margin-right:6px}
 .off{background:#f38ba8}
+#chatlog{height:180px;overflow:auto;font-size:13px;margin-bottom:8px}
+#chatlog:empty::before{content:"Ask about what the camera sees…";color:#6c7086}
+.msg{margin:4px 0}.msg .who{color:#89b4fa}.msg.a .who{color:#cba6f7}.msg .meta{color:#6c7086;font-size:11px}
+#chatrow{display:flex;gap:6px}
+#q{flex:1;background:#070a10;border:1px solid #1c2230;color:#cdd6f4;border-radius:6px;padding:6px 8px;font:inherit}
+#send{background:#1c2230;color:#cdd6f4;border:1px solid #313849;border-radius:6px;padding:6px 14px;cursor:pointer;font:inherit}
+#send:disabled{opacity:.5;cursor:default}
 </style></head><body>
 <header>
   <h1>◎ ARGUS</h1>
@@ -141,6 +195,13 @@ th{color:#6c7086;font-weight:500}tr+tr td{border-top:1px solid #151b27}
       <table><thead><tr><th>id</th><th>label</th><th>conf</th><th>zones</th><th>speed</th></tr></thead>
       <tbody id=ents></tbody></table></div>
     <div class=card style=margin-top:14px><h2>Event feed</h2><div id=feed></div></div>
+    <div class=card id=chatcard style="margin-top:14px;display:none"><h2>Ask the scene</h2>
+      <div id=chatlog></div>
+      <div id=chatrow>
+        <input id=q autocomplete=off placeholder="e.g. how many people are there?">
+        <button id=send>Ask</button>
+      </div>
+    </div>
   </div>
 </main>
 <script>
@@ -175,4 +236,23 @@ es.addEventListener('state',m=>renderState(JSON.parse(m.data)));
 es.addEventListener('ev',m=>addEvent(JSON.parse(m.data)));
 es.onopen=()=>$('conn').className='dot';
 es.onerror=()=>$('conn').className='dot off';
+
+// -- Tier 6 chat (only when a backend is wired in) --
+const CHAT=__CHAT_ENABLED__;
+function addMsg(who,text,cls,meta){const log=$('chatlog');const d=document.createElement('div');
+  d.className='msg '+(cls||'');
+  d.innerHTML=`<span class=who>${who}</span> <span class=body></span>`+(meta?` <span class=meta>${meta}</span>`:'');
+  d.querySelector('.body').textContent=text;log.appendChild(d);log.scrollTop=log.scrollHeight;return d;}
+async function ask(){const inp=$('q'),btn=$('send');const q=inp.value.trim();if(!q)return;
+  inp.value='';btn.disabled=true;addMsg('you',q,'');const pend=addMsg('argus','…','a');
+  try{const r=await fetch('/ask',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({q})});
+    const j=await r.json();pend.querySelector('.body').textContent=j.text;
+    if(!j.ok)pend.querySelector('.body').style.color='#f38ba8';
+    const m=pend.querySelector('.meta')||document.createElement('span');
+    m.className='meta';m.textContent=(j.source||'')+(j.latency_ms?(' · '+j.latency_ms+'ms'):'');pend.appendChild(m);
+  }catch(e){pend.querySelector('.body').textContent='request failed: '+e;}
+  finally{btn.disabled=false;inp.focus();}
+}
+if(CHAT){$('chatcard').style.display='';$('send').onclick=ask;
+  $('q').addEventListener('keydown',e=>{if(e.key==='Enter')ask();});}
 </script></body></html>"""

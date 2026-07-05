@@ -300,3 +300,36 @@ def test_mlx_load_failure_fails_soft(monkeypatch):
 def test_query_agents_are_subclasses():
     assert issubclass(StubQueryAgent, QueryAgent)
     assert isinstance(QueryAnswer.failure("x"), QueryAnswer)
+
+
+# --------------------------------------------------------------------------- #
+# dashboard chat integration (no HTTP server — the answer() path only)
+# --------------------------------------------------------------------------- #
+def test_dashboard_answer_enabled():
+    from streaming.sync import LiveDashboard
+
+    dash = LiveDashboard(query_agent=StubQueryAgent(), history=_populated_store())
+    assert dash.chat_enabled is True
+    res = dash.answer("how many people are there?")
+    assert res["ok"] is True
+    assert "2 person" in res["text"]
+    assert res["source"] == "stub"
+
+
+def test_dashboard_answer_disabled_without_agent():
+    from streaming.sync import LiveDashboard
+
+    dash = LiveDashboard()
+    assert dash.chat_enabled is False
+    res = dash.answer("hello?")
+    assert res["ok"] is False
+    assert "not enabled" in res["text"]
+
+
+def test_dashboard_answer_empty_question():
+    from streaming.sync import LiveDashboard
+
+    dash = LiveDashboard(query_agent=StubQueryAgent(), history=_populated_store())
+    res = dash.answer("   ")
+    assert res["ok"] is False
+    assert "empty" in res["text"]

@@ -161,16 +161,17 @@ def main(argv=None) -> int:
     chat_agent = None
     if args.dashboard is not None or args.powersync or args.chat:
         hub = SinkHub()
-        if args.dashboard is not None:
-            dashboard = LiveDashboard(port=args.dashboard)
-            hub.add(dashboard)
-        if args.powersync:
-            from streaming.sync.powersync_sink import PowerSyncSink
-            hub.add(PowerSyncSink())
         if args.chat:
             history = InMemoryHistoryStore()
             hub.add(history)                 # fed on the pipeline thread; chat reads it
             chat_agent = make_agent(args.llm)
+        if args.dashboard is not None:
+            # Passing the agent + history lights up the in-browser chat box too.
+            dashboard = LiveDashboard(port=args.dashboard, query_agent=chat_agent, history=history)
+            hub.add(dashboard)
+        if args.powersync:
+            from streaming.sync.powersync_sink import PowerSyncSink
+            hub.add(PowerSyncSink())
         publisher = StatePublisher(tracker, hub, snapshot_interval_s=0.4)
 
     source = _build_source(args)

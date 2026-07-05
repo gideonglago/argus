@@ -122,8 +122,17 @@ questions grounded in the live scene state + event log. Pick the backend with
 ```
 
 Then type e.g. `how many people are there?`, `what's happening?`,
-`was there a zone breach?`, `what happened a minute ago?`. See the JSON-vs-TOON
-token saving on your own hardware:
+`was there a zone breach?`, `what happened a minute ago?`.
+
+Add `--dashboard` alongside `--chat` to get the same chat **in the browser** — an
+"Ask the scene" box appears on the live dashboard and answers over the same state
+you're watching (via `POST /ask`):
+
+```bash
+./.venv/bin/python -m streaming.run_tier3 --device 0 --vlm fastvlm --chat --llm mlx --dashboard
+```
+
+See the JSON-vs-TOON token saving on your own hardware:
 
 ```bash
 ./.venv/bin/python -m streaming.query.benchmark_tokens --show
