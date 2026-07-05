@@ -29,3 +29,13 @@ pytest>=8           # drop-stale / reconnect unit tests
 # PowerSync / Postgres persistence (`--powersync`, needs DATABASE_URL):
 #   ./.venv/bin/pip install "psycopg[binary]"
 # The sync abstraction + tests need NONE of the above.
+
+# --- Tier 6 (query layer / chat, optional) ---
+# Local on-device backend (`--chat --llm mlx`): NO new deps — reuses mlx_lm,
+#   already present from the Tier-2 MLX stack. Downloads a small instruct model
+#   (default mlx-community/Qwen2.5-3B-Instruct-4bit) to the HF cache on first use.
+# Cloud backend (`--chat --llm gemini`):
+#   ./.venv/bin/pip install google-genai   # then: export GEMINI_API_KEY=…
+# The stub backend (`--chat --llm stub`), the TOON encoder, and all tests need
+# NONE of the above. The token benchmark uses transformers for a real count if
+# present, else a built-in heuristic.

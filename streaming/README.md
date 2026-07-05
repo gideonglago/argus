@@ -104,6 +104,31 @@ the Tier 1 deps (torch/ultralytics) in the venv.
 Zone CLI syntax (repeatable): `NAME:KIND:x1,y1,x2,y2`, coords normalized 0..1,
 `KIND` = `area | restricted`. Programmatic polygons go through the `Zone` API.
 
+## Try it (Tier 6 — ask the scene questions)
+
+Add `--chat` to any run to open a terminal REPL that answers natural-language
+questions grounded in the live scene state + event log. Pick the backend with
+`--llm`:
+
+```bash
+# Offline — deterministic stub, no model/key/network:
+./.venv/bin/python -m streaming.run_tier3 --video stock-footage-lab-*.webm --vlm stub --chat --llm stub
+
+# On-device — local LLM via MLX (downloads a small model on first question):
+./.venv/bin/python -m streaming.run_tier3 --device 0 --vlm fastvlm --chat --llm mlx
+
+# Cloud — Gemini (needs: pip install google-genai + export GEMINI_API_KEY):
+./.venv/bin/python -m streaming.run_tier3 --device 0 --chat --llm gemini
+```
+
+Then type e.g. `how many people are there?`, `what's happening?`,
+`was there a zone breach?`, `what happened a minute ago?`. See the JSON-vs-TOON
+token saving on your own hardware:
+
+```bash
+./.venv/bin/python -m streaming.query.benchmark_tokens --show
+```
+
 ## Layout
 
 ```
@@ -132,10 +157,19 @@ streaming/
     dashboard.py        LiveDashboard — FastAPI/SSE browser dashboard sink
     powersync_sink.py   PowerSyncSink — Postgres writer (PowerSync streams it)
     powersync.yaml      PowerSync sync rules for the scene_state / scene_events tables
+  query/                Tier 6 — conversational Q&A over live + historical state
+    agent.py            QueryAgent ABC + QueryAnswer + shared system prompt
+    stub.py             StubQueryAgent (deterministic intents, tests/offline)
+    mlx_agent.py        MlxQueryAgent — local text LLM via mlx_lm (on-device)
+    gemini.py           GeminiQueryAgent — cloud backend (google-genai, lazy)
+    context.py          SceneContext + build_context (pure retrieval → prompt)
+    history.py          HistoryStore + InMemoryHistoryStore (thread-safe read sink)
+    toon.py             TOON encoder — token-lean scene state at the LLM boundary
+    benchmark_tokens.py JSON-vs-TOON token benchmark
   spike.py              ingest CLI harness
   run_tier1.py          detection+tracking CLI
-  run_tier3.py          full-stack CLI (source → Tier 1 → 3, optional --vlm, --dashboard, --powersync)
-  tests/                drop-stale + reconnect + scene-state + tier2 + sync tests
+  run_tier3.py          full-stack CLI (source → Tier 1 → 3, optional --vlm, --dashboard, --powersync, --chat)
+  tests/                drop-stale + reconnect + scene-state + tier2 + sync + query tests
 ```
 
 ## Tier 3 design (scene state)
@@ -203,6 +237,40 @@ and never on the critical path.
 
 Run it: `--vlm stub` (no model) or `--vlm fastvlm` (needs `pip install mlx-vlm pillow`).
 
+## Tier 6 design (query layer)
+
+Conversational Q&A over the live scene graph + derived event log — "how many
+people?", "was there a breach?", "what happened a minute ago?".
+
+- **Swappable backend.** `QueryAgent.ask(question, context)` is the only contract,
+  mirroring `SceneUnderstander`. Backends: `StubQueryAgent` (deterministic, no
+  deps — tests/offline/demo), `MlxQueryAgent` (on-device text LLM via `mlx_lm`,
+  default `mlx-community/Qwen2.5-3B-Instruct-4bit`, zero new deps), and
+  `GeminiQueryAgent` (cloud, `google-genai` + `GEMINI_API_KEY`). Select with
+  `--llm stub|mlx|gemini`.
+- **Race-free reads.** Chat runs off the pipeline thread, so it never touches the
+  live mutable `SceneState`. Instead an `InMemoryHistoryStore` — a `StateSink`
+  fed on the pipeline thread — buffers the latest snapshot (drop-stale) plus
+  bounded rings of recent snapshots/events; the agent only ever reads that
+  thread-safe store. Same threading doctrine as Tier 4.
+- **TOON at the boundary.** Scene state reaches the model as TOON, not JSON: a
+  uniform array (`entities[]`, events) is written as one column header + one
+  compact row each instead of repeating every key. **Measured 35.7% fewer tokens**
+  (917 → 590 on a 6-entity/6-event snapshot, real Qwen2.5 tokenizer) — run
+  `python -m streaming.query.benchmark_tokens` to reproduce. `snapshot()` stays
+  pure JSON; TOON is applied *only* in the prompt path.
+- **Graceful degradation.** `ask()` never raises — a missing key/module/network
+  becomes `QueryAnswer.failure()` and the chat says so; the pipeline is untouched.
+- **Anti-hallucination prompt.** The shared system prompt instructs the model to
+  answer strictly from the provided state and say "I don't see that in the current
+  view" when it can't — grounding answers in Tier-1/2/3 truth.
+- **Historical questions** widen the event window automatically when the question
+  looks backward-looking ("earlier", "ago", "happened").
+
+Durable history (`PgHistoryStore` reading the `scene_events`/`scene_state` tables
+PowerSync already persists) and grounded-image chat (attach real frames — needs a
+FrameStore) are the next seams; image/KV caching lands with the latter.
+
 ## Roadmap — researched bleeding-edge upgrades (apply in-phase)
 
 Validated against the live 2026 landscape; each is parked at the phase it belongs
@@ -214,9 +282,10 @@ to so we adopt it where it actually pays off rather than chasing hype everywhere
 | **yolo-mlx** MLX-native backend | Tier 1 | parked | 1.1-2.6x faster than PyTorch-MPS on Apple Silicon. Add as a `Detector` subclass behind the existing ABC. |
 | **RF-DETR** (DINOv2 transformer) | Tier 1 | parked | Leads accuracy/occlusion but heavier & NVIDIA-tuned — a precision-mode swappable option, not the default. |
 | **FastVLM** (Apple, MLX) as Tier-2 default | Tier 2 (done) | **applied** | Gated VLM behind `SceneUnderstander`; off critical path; graceful degradation. Moondream/Qwen3-VL/Gemini are drop-in alternates. |
-| Image/KV caching (encode once, ask many) | Tier 6 chat | parked | The 21.7s→0.78s path — matters for multi-question grounding, not the heartbeat. Add via a `prepare`/`ask` seam on `SceneUnderstander`. |
-| **TOON** (Token-Oriented Object Notation) at the LLM boundary | query layer | parked | ~40% fewer tokens, equal/better parse accuracy, on **uniform arrays** (our `entities[]` + event log). Wires in where scene state is fed to an LLM (chat), NOT the JSON sync layer. Hybrid: TOON for tables, compact JSON for nested/scalar. Pure-Python `toon-format` lib. |
-| **Token benchmark** (JSON vs TOON on a real snapshot) | query layer | parked | Adopt TOON on measured numbers, not blog claims. |
+| **TOON** (Token-Oriented Object Notation) at the LLM boundary | query layer (done) | **applied** | `streaming/query/toon.py`. Measured **35.7% fewer tokens** on our snapshot (real Qwen2.5 tokenizer). Applied only in the chat prompt path; `snapshot()` stays JSON. Own zero-dep encoder for our uniform-array shapes (not the `toon-format` lib). |
+| **Token benchmark** (JSON vs TOON on a real snapshot) | query layer (done) | **applied** | `streaming/query/benchmark_tokens.py` — real HF tokenizer or heuristic fallback. TOON adopted on the measured number above. |
+| Image/KV caching (encode once, ask many) | Tier 6 chat | parked | The 21.7s→0.78s path — matters for grounded multi-question chat, not the heartbeat. Blocked on a FrameStore (attach real frames); add via the `prepare`/`ask` seam on `SceneUnderstander`. |
+| Local text LLM for chat (`mlx_lm`) | query layer (done) | **applied** | `MlxQueryAgent` — on-device, zero new deps. `GeminiQueryAgent` is the cloud alternate. |
 
 ## Tests
 

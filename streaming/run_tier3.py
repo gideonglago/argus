@@ -28,6 +28,11 @@ Examples (from the repo root, with the streaming venv):
   # Persist to Postgres for PowerSync (needs DATABASE_URL + psycopg):
   ./.venv/bin/python -m streaming.run_tier3 --device 0 --powersync
 
+  # Tier 6 — ask questions in the terminal about the live scene:
+  ./.venv/bin/python -m streaming.run_tier3 --video stock-footage-lab-*.webm --chat --llm stub
+  ./.venv/bin/python -m streaming.run_tier3 --device 0 --vlm fastvlm --chat --llm mlx    # on-device
+  # (--llm gemini needs: pip install google-genai + export GEMINI_API_KEY)
+
 Zone syntax (repeatable):  NAME:KIND:x1,y1,x2,y2   (coords normalized 0..1,
 KIND = area|restricted). Rectangles only from the CLI; richer polygons go
 through the Zone API directly.
@@ -38,14 +43,40 @@ from __future__ import annotations
 import argparse
 import logging
 import signal
+import threading
 import time
 
+from streaming.query import InMemoryHistoryStore, build_context, make_agent
 from streaming.scene import SceneTracker, Zone, ZoneKind
 from streaming.sources.ffmpeg_process import FFmpegProcessSource
 from streaming.sources.pyav_source import PyAVSource
 from streaming.sync import LiveDashboard, SinkHub, StatePublisher
 from streaming.tier1.yolo_detector import YoloDetector
 from streaming.tier2 import StubSceneUnderstander, Tier2Controller
+
+
+def _chat_repl(store, agent, stop) -> None:
+    """Read questions from stdin and answer them against the (thread-safe) store.
+
+    Runs in a daemon thread so it never blocks the pipeline. It only ever reads
+    the InMemoryHistoryStore — never the live tracker — so there is no race with
+    Tier 1. The first question with an mlx/gemini backend triggers a one-time
+    model load/download, which stalls only this thread.
+    """
+    print(f"\n[chat] query layer ready ({agent.name}). Ask a question, or 'quit'.")
+    while not stop["v"]:
+        try:
+            q = input("ask> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return
+        if not q:
+            continue
+        if q.lower() in ("quit", "exit", ":q"):
+            return
+        ctx = build_context(store, question=q)
+        ans = agent.ask(q, ctx)
+        tag = "" if ans.ok else " [error]"
+        print(f"[chat]{tag} {ans.text}  ({ans.latency_ms:.0f}ms · {ans.source})")
 
 
 def _build_source(args):
@@ -86,6 +117,10 @@ def main(argv=None) -> int:
                    metavar="PORT", help="serve a live browser dashboard (default port 8800)")
     p.add_argument("--powersync", action="store_true",
                    help="persist state+events to Postgres (needs DATABASE_URL + psycopg)")
+    p.add_argument("--chat", action="store_true",
+                   help="enable the Tier-6 query layer (ask questions in the terminal)")
+    p.add_argument("--llm", choices=["stub", "mlx", "gemini"], default="stub",
+                   help="chat backend: stub (offline) | mlx (on-device) | gemini (cloud)")
     args = p.parse_args(argv)
 
     logging.basicConfig(
@@ -100,10 +135,13 @@ def main(argv=None) -> int:
     tracker = SceneTracker("t3", zones=zones)
 
     # Tier-4 seam: every derived event flows to this sink. Today it just prints;
-    # tomorrow it is the PowerSync upsert.
-    tracker.events.subscribe(
-        lambda e: print(f"  ⚡ EVENT {e.type.value:16s} {e.message}")
-    )
+    # tomorrow it is the PowerSync upsert. Suppressed under --chat so the raw event
+    # firehose doesn't fight the REPL prompt (events stay queryable: "what just
+    # happened?").
+    if not args.chat:
+        tracker.events.subscribe(
+            lambda e: print(f"  ⚡ EVENT {e.type.value:16s} {e.message}")
+        )
 
     # Tier 2 (optional): gated semantic understanding off the critical path.
     tier2 = None
@@ -115,10 +153,13 @@ def main(argv=None) -> int:
             understander = StubSceneUnderstander(latency_s=0.3)
         tier2 = Tier2Controller(tracker, understander, heartbeat_s=args.heartbeat)
 
-    # Tier 4 (optional): fan live state + events to a dashboard and/or Postgres.
+    # Tier 4/6 (optional): fan live state + events to a dashboard, Postgres, and/or
+    # the in-memory history store the chat layer reads from.
     publisher = None
     dashboard = None
-    if args.dashboard is not None or args.powersync:
+    history = None
+    chat_agent = None
+    if args.dashboard is not None or args.powersync or args.chat:
         hub = SinkHub()
         if args.dashboard is not None:
             dashboard = LiveDashboard(port=args.dashboard)
@@ -126,6 +167,10 @@ def main(argv=None) -> int:
         if args.powersync:
             from streaming.sync.powersync_sink import PowerSyncSink
             hub.add(PowerSyncSink())
+        if args.chat:
+            history = InMemoryHistoryStore()
+            hub.add(history)                 # fed on the pipeline thread; chat reads it
+            chat_agent = make_agent(args.llm)
         publisher = StatePublisher(tracker, hub, snapshot_interval_s=0.4)
 
     source = _build_source(args)
@@ -148,10 +193,18 @@ def main(argv=None) -> int:
             detector.detect(warm)
             break
 
+    # Tier 6 (optional): chat REPL in a daemon thread once the pipeline is live.
+    if history is not None and chat_agent is not None:
+        threading.Thread(
+            target=_chat_repl, args=(history, chat_agent, stop), name="chat", daemon=True
+        ).start()
+
     started = time.monotonic()
     last_report = started
     processed = 0
     min_interval = (1.0 / args.max_fps) if args.max_fps else 0.0
+    # Quieter live readout when chatting, so it doesn't fight the REPL prompt.
+    report_interval = 5.0 if args.chat else 1.0
 
     try:
         while not stop["v"]:
@@ -172,7 +225,7 @@ def main(argv=None) -> int:
             processed += 1
 
             now = time.monotonic()
-            if now - last_report >= 1.0:
+            if now - last_report >= report_interval:
                 proc_fps = processed / (now - started)
                 ents = state.confirmed_entities()
                 occ = {k: len(v) for k, v in state.zone_occupancy.items() if v}
