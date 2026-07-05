@@ -45,6 +45,13 @@ class LiveDashboard(StateSink):
         self._seq = 0
         self._server = None
         self._thread: Optional[threading.Thread] = None
+        # Latest video frame as JPEG bytes (drop-stale), so the browser can show
+        # the actual footage behind the detection boxes instead of a black canvas.
+        # Encoding is throttled and happens on the pipeline thread in offer_frame.
+        self._frame_lock = threading.Lock()
+        self._latest_jpeg: Optional[bytes] = None
+        self._video_fps = 12.0
+        self._last_frame_t = 0.0
         # Optional Tier-6 chat: a QueryAgent + a HistoryStore to read from. When
         # both are present the page shows a chat box and POST /ask answers
         # questions grounded in the same live state the dashboard renders.
@@ -74,6 +81,41 @@ class LiveDashboard(StateSink):
     def _events_since(self, seq: int) -> list[Tuple[int, dict]]:
         with self._lock:
             return [(s, e) for (s, e) in self._events if s > seq]
+
+    # -- video (the actual frame behind the boxes) ------------------------
+    def offer_frame(self, frame) -> None:
+        """Store the latest frame as JPEG for the /video stream. Cheap + throttled.
+
+        Called from the pipeline loop each iteration. Rate-limited to _video_fps
+        and drop-stale (only the freshest frame is kept), so a browser watching
+        never adds backpressure to Tier 1.
+        """
+        import time as _time
+
+        now = _time.monotonic()
+        if (now - self._last_frame_t) < (1.0 / self._video_fps):
+            return
+        self._last_frame_t = now
+        jpg = self._encode(frame.data)
+        if jpg is not None:
+            with self._frame_lock:
+                self._latest_jpeg = jpg
+
+    @staticmethod
+    def _encode(rgb) -> Optional[bytes]:
+        """RGB ndarray -> downsized JPEG bytes. Lazy cv2; None on any failure."""
+        try:
+            import cv2  # type: ignore
+
+            h, w = rgb.shape[:2]
+            if w > 960:
+                scale = 960.0 / w
+                rgb = cv2.resize(rgb, (960, max(1, int(h * scale))))
+            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+            ok, buf = cv2.imencode(".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            return buf.tobytes() if ok else None
+        except Exception:  # noqa: BLE001 — a bad frame must never break the pipeline
+            return None
 
     # -- chat (Tier 6) -----------------------------------------------------
     def answer(self, question: str) -> dict:
@@ -117,6 +159,12 @@ class LiveDashboard(StateSink):
         def stream() -> "StreamingResponse":
             return StreamingResponse(self._sse(), media_type="text/event-stream")
 
+        @app.get("/video")
+        def video() -> "StreamingResponse":
+            return StreamingResponse(
+                self._mjpeg(), media_type="multipart/x-mixed-replace; boundary=frame"
+            )
+
         @app.post("/ask")
         def ask(payload: dict = Body(...)) -> dict:
             return self.answer(payload.get("q", ""))
@@ -142,6 +190,17 @@ class LiveDashboard(StateSink):
                 last_seq = s
             await asyncio.sleep(0.2)
 
+    async def _mjpeg(self):
+        import asyncio
+
+        head = b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: "
+        while True:
+            with self._frame_lock:
+                jpg = self._latest_jpeg
+            if jpg:
+                yield head + str(len(jpg)).encode() + b"\r\n\r\n" + jpg + b"\r\n"
+            await asyncio.sleep(1.0 / 15.0)
+
     def close(self) -> None:
         if self._server is not None:
             self._server.should_exit = True
@@ -161,7 +220,9 @@ h1{font-size:16px;margin:0;letter-spacing:.5px}
 main{display:grid;grid-template-columns:1.1fr .9fr;gap:14px;padding:14px}
 .card{background:#0d111a;border:1px solid #1c2230;border-radius:10px;padding:12px}
 .card h2{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#6c7086;margin:0 0 8px}
-canvas{width:100%;background:#070a10;border-radius:8px;border:1px solid #1c2230}
+#stage{position:relative;width:100%;border-radius:8px;overflow:hidden;border:1px solid #1c2230;background:#070a10;line-height:0}
+#vid{width:100%;display:block}
+#cv{position:absolute;inset:0;width:100%;height:100%}
 table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:3px 6px;font-size:13px}
 th{color:#6c7086;font-weight:500}tr+tr td{border-top:1px solid #151b27}
 #sem{min-height:38px;color:#bac2de}.stale{color:#6c7086;font-style:italic}
@@ -188,7 +249,8 @@ th{color:#6c7086;font-weight:500}tr+tr td{border-top:1px solid #151b27}
   <span class=pill>events <b id=evtot>0</b></span>
 </header>
 <main>
-  <div class=card><h2>Scene</h2><canvas id=cv width=854 height=480></canvas></div>
+  <div class=card><h2>Scene</h2>
+    <div id=stage><img id=vid alt=""><canvas id=cv width=854 height=480></canvas></div></div>
   <div>
     <div class=card><h2>What's happening</h2><div id=sem class=stale>waiting…</div></div>
     <div class=card style=margin-top:14px><h2>Entities</h2>
@@ -210,7 +272,7 @@ const cv=$('cv'),cx=cv.getContext('2d');let evtot=0;
 const COL={person:'#a6e3a1',car:'#89b4fa',chair:'#f9e2af',default:'#cba6f7'};
 function draw(s){
   const [W,H]=s.frame_size&&s.frame_size[0]?s.frame_size:[854,480];
-  cv.width=W;cv.height=H;cx.clearRect(0,0,W,H);cx.fillStyle='#070a10';cx.fillRect(0,0,W,H);
+  cv.width=W;cv.height=H;cx.clearRect(0,0,W,H);   // transparent — the video shows through
   cx.lineWidth=2;cx.font='13px monospace';
   for(const e of s.entities||[]){const[x1,y1,x2,y2]=e.bbox;const c=COL[e.label]||COL.default;
     cx.strokeStyle=c;cx.strokeRect(x1,y1,x2-x1,y2-y1);
@@ -231,6 +293,7 @@ function addEvent(e){evtot++;$('evtot').textContent=evtot;
   d.textContent=`${t}  ${e.message}`;f.prepend(d);
   while(f.childElementCount>200)f.removeChild(f.lastChild);
 }
+$('vid').src='/video';   // live footage behind the boxes (waits for the first frame)
 const es=new EventSource('/stream');
 es.addEventListener('state',m=>renderState(JSON.parse(m.data)));
 es.addEventListener('ev',m=>addEvent(JSON.parse(m.data)));

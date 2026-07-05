@@ -104,14 +104,16 @@ def test_zone_enter_and_exit_events():
     _confirm(tr, 1, 100, 200)
     assert "right" not in [z for e in tr.state.entities.values() for z in e.zones]
 
-    # Move into right half.
-    tr.update(_result(5, 1.0, [_person(1, 500, 200)]))
+    # Move into right half and hold past the enter hysteresis (0.3s).
+    for i, ts in enumerate([1.0, 1.2, 1.4], start=5):
+        tr.update(_result(i, ts, [_person(1, 500, 200)]))
     assert tr.state.entities[1].zones == {"right"}
     assert 1 in tr.state.zone_occupancy["right"]
     assert EventType.ZONE_ENTERED in _types(tr)
 
-    # Move back out.
-    tr.update(_result(6, 1.2, [_person(1, 100, 200)]))
+    # Move back out and hold past the exit hysteresis (0.6s).
+    for i, ts in enumerate([2.0, 2.4, 2.8], start=8):
+        tr.update(_result(i, ts, [_person(1, 100, 200)]))
     assert tr.state.entities[1].zones == set()
     assert 1 not in tr.state.zone_occupancy["right"]
     assert EventType.ZONE_EXITED in _types(tr)
@@ -121,10 +123,27 @@ def test_restricted_zone_emits_breach():
     zone = Zone.rect("vault", 0.0, 0.0, 0.4, 1.0, kind=ZoneKind.RESTRICTED)
     tr = SceneTracker("t", zones=[zone], confirm_seconds=0.2)
     _confirm(tr, 1, 500, 200)  # start outside (right side)
-    tr.update(_result(5, 1.0, [_person(1, 50, 200)]))  # cross into vault
+    # Cross into the vault and hold past the enter hysteresis.
+    for i, ts in enumerate([1.0, 1.2, 1.4], start=5):
+        tr.update(_result(i, ts, [_person(1, 50, 200)]))
     types = _types(tr)
     assert EventType.ZONE_BREACH in types
     assert EventType.ZONE_ENTERED not in types  # restricted -> breach, not enter
+
+
+def test_zone_edge_flicker_is_suppressed():
+    # An anchor jittering across a zone boundary every frame must NOT produce a
+    # storm of enter/exit/breach events — the hysteresis dead-band absorbs it.
+    zone = Zone.rect("right", 0.5, 0.0, 1.0, 1.0, kind=ZoneKind.RESTRICTED)
+    tr = SceneTracker("t", zones=[zone], confirm_seconds=0.2)
+    _confirm(tr, 1, 200, 200)  # confirmed clearly outside
+    # Alternate just left/right of x=0.5 (320/640) every frame.
+    xs = [305, 335, 300, 340, 310, 330, 300, 340]
+    for i, x in enumerate(xs):
+        tr.update(_result(10 + i, 0.6 + i * 0.05, [_person(1, x, 200)]))
+    zone_events = [t for t in _types(tr) if t.value.startswith("zone_")]
+    assert zone_events == []
+    assert tr.state.entities[1].zones == set()
 
 
 def test_zones_are_resolution_independent():

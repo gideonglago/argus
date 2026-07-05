@@ -58,6 +58,11 @@ class Entity:
     _centers: Deque[Tuple[float, float, float]] = field(
         default_factory=lambda: deque(maxlen=12)
     )
+    # Per-zone hysteresis bookkeeping: zone name -> (raw_inside, since_monotonic).
+    # Tracks how long the *raw* anchor-in-zone test has held its current value, so
+    # committed membership only flips after sustained presence/absence (kills the
+    # breach↔exit flicker when an anchor sits on a zone boundary).
+    _zone_hold: Dict[str, Tuple[bool, float]] = field(default_factory=dict)
 
     def age_seconds(self, now_monotonic: float) -> float:
         return now_monotonic - self.first_seen_monotonic

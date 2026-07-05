@@ -333,3 +333,20 @@ def test_dashboard_answer_empty_question():
     res = dash.answer("   ")
     assert res["ok"] is False
     assert "empty" in res["text"]
+
+
+def test_dashboard_video_encode_and_offer():
+    pytest.importorskip("cv2")
+    import numpy as np
+
+    from streaming.frame import Frame
+    from streaming.sync import LiveDashboard
+
+    dash = LiveDashboard()
+    rgb = np.zeros((48, 64, 3), dtype=np.uint8)
+    jpg = dash._encode(rgb)
+    assert jpg is not None and jpg[:2] == b"\xff\xd8"  # JPEG start-of-image marker
+
+    dash.offer_frame(Frame(data=rgb, seq=1, ts_monotonic=0.0, source_id="t"))
+    with dash._frame_lock:
+        assert dash._latest_jpeg is not None

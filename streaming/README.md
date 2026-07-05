@@ -193,6 +193,10 @@ streaming/
 - **Resolution-independent zones.** Polygons live in normalized 0..1 coords, so
   the same config works at 640×480 or 4K and survives a reconnect at a new size.
   Membership uses the bottom-center (ground-contact) anchor by default.
+- **Zone hysteresis (robustness).** Membership only commits after the anchor stays
+  inside for `zone_enter_seconds` (0.3s) and only releases after it stays outside
+  for `zone_exit_seconds` (0.6s). This dead-band absorbs detection jitter so a box
+  sitting on a zone edge no longer flip-flops breach↔exit every frame.
 - **Activity** is a smoothed mean of confirmed-entity center speed, banded
   idle/low/medium/high, emitting `activity_change` on band crossings.
 - **Semantic slot** is owned by Tier 2 via `note_semantic`; Tier 3 only stores
@@ -213,7 +217,10 @@ Fan the live scene state + event log out to any number of clients.
   own buffers.
 - **Live dashboard.** `--dashboard` serves a self-contained page over SSE — bbox
   canvas, entity table, zones, activity, semantic, and a live event feed. One
-  EventSource connection, native reconnect, no build step.
+  EventSource connection, native reconnect, no build step. The scene panel shows
+  the **actual video** (an MJPEG `/video` stream of throttled, drop-stale JPEG
+  frames encoded off the critical path) with the detection boxes drawn on a
+  transparent canvas over it.
 - **PowerSync path.** `--powersync` upserts the latest snapshot per stream and
   appends events to Postgres; `powersync.yaml` streams those rows to every client
   with offline replay. Writes happen on a background thread (snapshots coalesced

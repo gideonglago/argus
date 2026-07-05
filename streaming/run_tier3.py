@@ -221,6 +221,8 @@ def main(argv=None) -> int:
             state = tracker.update(result)
             if tier2 is not None:
                 tier2.offer(frame)        # cheap; the worker decides when to look
+            if dashboard is not None:
+                dashboard.offer_frame(frame)   # cheap + throttled; feeds the /video stream
             if publisher is not None:
                 publisher.tick(time.monotonic())   # cheap; snapshots on cadence
             processed += 1

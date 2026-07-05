@@ -58,6 +58,8 @@ class SceneTracker:
         *,
         confirm_seconds: float = 0.3,
         exit_grace_seconds: float = 1.5,
+        zone_enter_seconds: float = 0.3,
+        zone_exit_seconds: float = 0.6,
         anchor: str = "bottom_center",
         semantic_ttl_seconds: float = 10.0,
         activity_smoothing: float = 0.3,   # EMA alpha for scene activity
@@ -67,6 +69,13 @@ class SceneTracker:
         self.zones: List[Zone] = list(zones or [])
         self.confirm_seconds = confirm_seconds
         self.exit_grace_seconds = exit_grace_seconds
+        # Zone-membership hysteresis: an anchor must stay inside for
+        # zone_enter_seconds before membership commits (and outside for
+        # zone_exit_seconds before it releases). This dead-band absorbs the
+        # detection jitter that otherwise makes a box on a zone edge flip
+        # breach↔exit every frame.
+        self.zone_enter_seconds = zone_enter_seconds
+        self.zone_exit_seconds = zone_exit_seconds
         self.anchor = anchor
         self.semantic_ttl_seconds = semantic_ttl_seconds
         self.activity_smoothing = activity_smoothing
@@ -100,7 +109,7 @@ class SceneTracker:
                 self._touch(entity, det, now)
 
             self._maybe_confirm(entity, now)
-            self._update_zones(entity)
+            self._update_zones(entity, now)
 
         self._reap_missing(seen_ids, now)
         self._update_activity(now)
@@ -170,45 +179,53 @@ class SceneTracker:
             del self.state.entities[tid]
 
     # -------------------------------------------------------------------- zones
-    def _update_zones(self, e: Entity) -> None:
+    def _update_zones(self, e: Entity, now: float) -> None:
         if not self.zones or not self.state.frame_width or not self.state.frame_height:
             return
         ax, ay = _anchor_point(e.bbox, self.anchor)
         nx = ax / self.state.frame_width
         ny = ay / self.state.frame_height
-        current = {z.name for z in self.zones if z.contains(nx, ny)}
-
-        entered = current - e.zones
-        exited = e.zones - current
         confirmed = e.status is EntityStatus.CONFIRMED
 
-        for zname in entered:
-            self.state.zone_occupancy.setdefault(zname, set())
-            if confirmed:
-                self.state.zone_occupancy[zname].add(e.track_id)
-            zone = self._zone(zname)
-            if confirmed:
-                if zone and zone.kind is ZoneKind.RESTRICTED:
+        for zone in self.zones:
+            zname = zone.name
+            raw_in = zone.contains(nx, ny)
+            committed = zname in e.zones
+
+            # How long has the raw membership held its current value?
+            prev = e._zone_hold.get(zname)
+            if prev is None or prev[0] != raw_in:
+                e._zone_hold[zname] = (raw_in, now)   # raw state (re)set now
+                held = 0.0
+            else:
+                held = now - prev[1]
+
+            # Commit a change only once the raw state has held past the dead-band.
+            if raw_in and not committed and held >= self.zone_enter_seconds:
+                e.zones.add(zname)
+                if confirmed:
+                    self.state.zone_occupancy.setdefault(zname, set()).add(e.track_id)
+                    if zone.kind is ZoneKind.RESTRICTED:
+                        self.events.emit(
+                            EventType.ZONE_BREACH, now, self.source_id,
+                            f"{e.label}#{e.track_id} breached restricted zone {zname!r}",
+                            {"track_id": e.track_id, "label": e.label, "zone": zname},
+                        )
+                    else:
+                        self.events.emit(
+                            EventType.ZONE_ENTERED, now, self.source_id,
+                            f"{e.label}#{e.track_id} entered zone {zname!r}",
+                            {"track_id": e.track_id, "label": e.label, "zone": zname},
+                        )
+            elif not raw_in and committed and held >= self.zone_exit_seconds:
+                e.zones.discard(zname)
+                self.state.zone_occupancy.get(zname, set()).discard(e.track_id)
+                if confirmed:
                     self.events.emit(
-                        EventType.ZONE_BREACH, e.last_seen_monotonic, self.source_id,
-                        f"{e.label}#{e.track_id} breached restricted zone {zname!r}",
+                        EventType.ZONE_EXITED, now, self.source_id,
+                        f"{e.label}#{e.track_id} left zone {zname!r}",
                         {"track_id": e.track_id, "label": e.label, "zone": zname},
                     )
-                else:
-                    self.events.emit(
-                        EventType.ZONE_ENTERED, e.last_seen_monotonic, self.source_id,
-                        f"{e.label}#{e.track_id} entered zone {zname!r}",
-                        {"track_id": e.track_id, "label": e.label, "zone": zname},
-                    )
-        for zname in exited:
-            self.state.zone_occupancy.get(zname, set()).discard(e.track_id)
-            if confirmed:
-                self.events.emit(
-                    EventType.ZONE_EXITED, e.last_seen_monotonic, self.source_id,
-                    f"{e.label}#{e.track_id} left zone {zname!r}",
-                    {"track_id": e.track_id, "label": e.label, "zone": zname},
-                )
-        e.zones = current
 
     def _zone(self, name: str) -> Optional[Zone]:
         for z in self.zones:
