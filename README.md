@@ -82,7 +82,7 @@ falls behind, layered with semantic reasoning that fires only when it matters.
 ## Quickstart
 
 ```bash
-git clone https://github.com/osamabinIaggin/argus.git
+git clone https://github.com/gideonglago/argus.git
 cd argus
 
 # Dedicated inference environment (Apple Silicon)
