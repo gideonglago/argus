@@ -108,4 +108,5 @@ to discuss a direction, or send a PR. Run the test suite with:
 
 ## License
 
-MIT
+[MIT](LICENSE) for the code in this repository. Ultralytics YOLO and the model weights are installed
+separately and keep their own licenses. Ultralytics is AGPL-3.0 unless you buy a commercial license.
